@@ -104,7 +104,7 @@ jobs:
         with:
           script: |
             const title = `🔴 Price Snapshot Refresh Failed - ${new Date().toISOString().split('T')[0]}`;
-            const body = `## Workflow Failure\n\n**Workflow:** Price Snapshot Refresh (eBay)\n**Run:** [${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})\n**Triggered by:** ${context.eventName}\n\n### Likely Causes\n- Missing \`DOTENV_PRIVATE_KEY\` secret (required to decrypt .env)\n- eBay Finding API issues\n- Supabase connectivity problems\n\nPlease check the workflow logs for details.`;
+            const body = `## Workflow Failure\n\n**Workflow:** Price Snapshot Refresh (eBay)\n**Run:** [${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})\n**Triggered by:** ${context.eventName}\n\n### Likely Causes\n- Missing \`DOTENV_PRIVATE_KEY\` secret (required to decrypt .env)\n- eBay Browse API or OAuth issues (check EBAY_APP_ID / EBAY_CERT_ID)\n- Supabase connectivity problems\n\nPlease check the workflow logs for details.`;
 
             // Check if similar issue already exists
             const issues = await github.rest.issues.listForRepo({

@@ -18,7 +18,16 @@ const DEFAULT_REFRESH_HOURS = 24;
 const CACHE_HISTORY_LIMIT = 64;
 const REQUEST_DELAY_MS = 850;
 const SOURCE = "ebay";
-const EBAY_ENDPOINT = "https://svcs.ebay.com/services/search/FindingService/v1";
+// eBay decommissioned the Finding API (findCompletedItems) on 2025-02-05.
+// Sold-item data now lives behind the Limited Release Marketplace Insights API,
+// so this script uses the Browse API and records the median *asking* price of
+// active fixed-price listings instead.
+const EBAY_TOKEN_ENDPOINT = "https://api.ebay.com/identity/v1/oauth2/token";
+const EBAY_BROWSE_ENDPOINT = "https://api.ebay.com/buy/browse/v1/item_summary/search";
+const EBAY_OAUTH_SCOPE = "https://api.ebay.com/oauth/api_scope";
+const EBAY_RESULT_LIMIT = 50;
+const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+const PRICE_BASIS = "active_listing_median";
 
 class SkipEbayPriceError extends Error {
   constructor(message) {
@@ -84,46 +93,96 @@ function median(values) {
   return sorted[mid];
 }
 
-async function fetchEbayPrice(game, appId, globalId) {
-  const fetchImpl = await ensureFetch();
+/**
+ * Map a legacy Finding API GLOBAL-ID (e.g. "EBAY-US") to a Browse API
+ * marketplace ID (e.g. "EBAY_US"). EBAY_MARKETPLACE_ID overrides this.
+ */
+function resolveMarketplaceId(globalId) {
+  const value = String(globalId || "EBAY-US")
+    .trim()
+    .toUpperCase();
+  const LEGACY_MAP = {
+    "EBAY-ENCA": "EBAY_CA",
+    "EBAY-FRCA": "EBAY_CA",
+    "EBAY-MOTOR": "EBAY_MOTORS",
+  };
+  if (LEGACY_MAP[value]) return LEGACY_MAP[value];
+  return value.replace(/-/g, "_");
+}
+
+/**
+ * Returns a function that yields a cached application access token
+ * (OAuth client credentials grant), refreshing it shortly before expiry.
+ */
+function createTokenProvider(appId, certId, fetchImpl, now = () => Date.now()) {
+  let cached = null;
+  return async function getToken() {
+    if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > now()) {
+      return cached.token;
+    }
+    const basic = Buffer.from(`${appId}:${certId}`).toString("base64");
+    const response = await fetchImpl(EBAY_TOKEN_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${basic}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        scope: EBAY_OAUTH_SCOPE,
+      }).toString(),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      throw new Error(`eBay OAuth token request failed (${response.status}): ${text}`);
+    }
+    const payload = await response.json();
+    if (!payload?.access_token) {
+      throw new Error("eBay OAuth response did not include an access_token");
+    }
+    const ttlMs = Number(payload.expires_in || 0) * 1000;
+    cached = { token: payload.access_token, expiresAt: now() + ttlMs };
+    return cached.token;
+  };
+}
+
+function buildBrowseUrl(game, currency = "USD") {
   const params = new URLSearchParams({
-    "OPERATION-NAME": "findCompletedItems",
-    "SERVICE-VERSION": "1.13.0",
-    "SECURITY-APPNAME": appId,
-    "RESPONSE-DATA-FORMAT": "JSON",
-    "REST-PAYLOAD": "true",
-    keywords: buildSearchQuery(game),
-    "itemFilter(0).name": "SoldItemsOnly",
-    "itemFilter(0).value": "true",
-    "itemFilter(1).name": "HideDuplicateItems",
-    "itemFilter(1).value": "true",
-    "paginationInput.entriesPerPage": "24",
-    sortOrder: "EndTimeSoonest",
-    "GLOBAL-ID": globalId,
+    q: buildSearchQuery(game),
+    limit: String(EBAY_RESULT_LIMIT),
+    filter: `buyingOptions:{FIXED_PRICE},priceCurrency:${currency}`,
   });
-  const url = `${EBAY_ENDPOINT}?${params.toString()}`;
-  const response = await fetchImpl(url, { headers: { accept: "application/json" } });
+  return `${EBAY_BROWSE_ENDPOINT}?${params.toString()}`;
+}
+
+function extractPriceCents(payload, currency = "USD") {
+  const items = Array.isArray(payload?.itemSummaries) ? payload.itemSummaries : [];
+  return items
+    .map((item) => item?.price)
+    .filter((price) => price && price.currency === currency)
+    .map((price) => toCents(price.value))
+    .filter((value) => Number.isFinite(value));
+}
+
+async function fetchEbayPrice(game, { getToken, marketplaceId, fetchImpl }) {
+  const token = await getToken();
+  const response = await fetchImpl(buildBrowseUrl(game), {
+    headers: {
+      accept: "application/json",
+      Authorization: `Bearer ${token}`,
+      "X-EBAY-C-MARKETPLACE-ID": marketplaceId,
+    },
+  });
   if (!response.ok) {
     const text = await response.text();
-    throw new Error(`eBay request failed (${response.status}): ${text}`);
+    throw new Error(`eBay Browse request failed (${response.status}): ${text}`);
   }
   const payload = await response.json();
-  const root = payload?.findCompletedItemsResponse?.[0];
-  if (!root || root.ack?.[0] !== "Success") {
-    throw new Error(
-      root?.errorMessage?.[0]?.error?.[0]?.message?.[0] || "eBay returned an error"
-    );
-  }
-  const items = root.searchResult?.[0]?.item || [];
-  const cents = items
-    .map((item) => item?.sellingStatus?.[0]?.currentPrice?.[0])
-    .filter((price) => price && price["@currencyId"] === "USD")
-    .map((price) => toCents(price.__value__))
-    .filter((value) => Number.isFinite(value));
+  const cents = extractPriceCents(payload);
   const selected = median(cents);
   if (!Number.isFinite(selected)) {
     throw new SkipEbayPriceError(
-      `No sold prices in USD found (GLOBAL-ID=${globalId}); skipping`
+      `No active USD listings found (marketplace=${marketplaceId}); skipping`
     );
   }
   return { price_cents: selected, sampleSize: cents.length };
@@ -261,6 +320,7 @@ function buildSnapshot(game, cents, sampleSize) {
     region_code: resolvePrimaryRegion(game),
     metadata: {
       ebay_sample_size: sampleSize,
+      ebay_price_basis: PRICE_BASIS,
       region_inferred: resolvePrimaryRegion(game),
     },
   };
@@ -275,7 +335,18 @@ async function main() {
     console.error("❌ EBAY_APP_ID missing. Update your .env file.");
     process.exit(1);
   }
-  const ebayGlobalId = (process.env.EBAY_GLOBAL_ID || "EBAY-US").trim();
+  const ebayCertId = (process.env.EBAY_CERT_ID || "").trim();
+  if (!ebayCertId) {
+    console.error(
+      "❌ EBAY_CERT_ID missing. The Browse API needs it for OAuth. Update your .env file."
+    );
+    process.exit(1);
+  }
+  const marketplaceId = (
+    process.env.EBAY_MARKETPLACE_ID || resolveMarketplaceId(process.env.EBAY_GLOBAL_ID)
+  ).trim();
+  const fetchImpl = await ensureFetch();
+  const getToken = createTokenProvider(ebayAppId, ebayCertId, fetchImpl);
   const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
   const supabaseUrl = (process.env.SUPABASE_URL || "").trim();
   const supabaseEndpoint = supabaseUrl
@@ -298,18 +369,18 @@ async function main() {
   }
 
   console.log(
-    `Fetching eBay sold listings for ${targets.length} game(s).${options.dryRun ? " (dry run)" : ""}`
+    `Fetching eBay active listings for ${targets.length} game(s).${options.dryRun ? " (dry run)" : ""}`
   );
   let success = 0;
   let failures = 0;
   let skipped = 0;
   for (const game of targets) {
     try {
-      const { price_cents: cents, sampleSize } = await fetchEbayPrice(
-        game,
-        ebayAppId,
-        ebayGlobalId
-      );
+      const { price_cents: cents, sampleSize } = await fetchEbayPrice(game, {
+        getToken,
+        marketplaceId,
+        fetchImpl,
+      });
       const snapshot = buildSnapshot(game, cents, sampleSize);
       updateCacheRecord(cache, snapshot);
       if (!options.dryRun) {
@@ -318,7 +389,7 @@ async function main() {
       }
       success += 1;
       console.log(
-        `✅ ${game.name} [${game.platform}] – Median sold $${(cents / 100).toFixed(2)} (${sampleSize})`
+        `✅ ${game.name} [${game.platform}] – Median asking $${(cents / 100).toFixed(2)} (${sampleSize})`
       );
     } catch (err) {
       if (err instanceof SkipEbayPriceError || err?.isSkip) {
@@ -336,9 +407,30 @@ async function main() {
     writeCache(CACHE_PATH, cache);
   }
   console.log(`Done. ${success} succeeded, ${failures} failed, ${skipped} skipped.`);
+  if (failures > 0 && success === 0) {
+    // Every request errored (bad credentials, API outage, retired endpoint).
+    // Fail the job so the workflow opens an issue instead of reporting green.
+    console.error("❌ Every eBay request failed; exiting with an error.");
+    process.exitCode = 1;
+  }
 }
 
-main().catch((err) => {
-  console.error("❌ Unexpected error", err);
-  process.exit(1);
-});
+module.exports = {
+  parseArgs,
+  buildSearchQuery,
+  median,
+  resolveMarketplaceId,
+  createTokenProvider,
+  buildBrowseUrl,
+  extractPriceCents,
+  fetchEbayPrice,
+  buildSnapshot,
+  SkipEbayPriceError,
+};
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("❌ Unexpected error", err);
+    process.exit(1);
+  });
+}

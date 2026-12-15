@@ -41,21 +41,21 @@ Row Level Security allows public read access while inserts/deletes are restricte
 - `scripts/update-ebay-prices.cjs` (eBay Finding API; median sold price from completed listings)
 
 1. Read `games.csv` to build a de-duped list of `game_name + platform`.
-2. Fetch the latest price for the next stale title from eBay (`EBAY_APP_ID`, `EBAY_GLOBAL_ID`).
+2. Fetch the median asking price of active fixed-price listings for the next stale title from the eBay Browse API (OAuth client credentials with `EBAY_APP_ID` + `EBAY_CERT_ID`; marketplace from `EBAY_MARKETPLACE_ID` or `EBAY_GLOBAL_ID`). eBay retired the Finding API (sold listings) on 2025-02-05; sold-price data now requires the Limited Release Marketplace Insights API.
 3. Write/upsert a snapshot via Supabase REST (`SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`) and keep a local cache (`data/ebay-price-cache.json`).
 4. Update the fallback dataset `data/sample-price-history.json` so the UI still showcases the feature when Supabase credentials aren't present.
 
 Run it with:
 
 \`\`\`bash
-EBAY_APP_ID=... SUPABASE_SERVICE_ROLE_KEY=... npm run prices:update -- --limit 25
+EBAY_APP_ID=... EBAY_CERT_ID=... SUPABASE_SERVICE_ROLE_KEY=... npm run prices:update -- --limit 25
 \`\`\`
 
 Use `--filter "chrono trigger"` for targeted refreshes or `--dry-run` to validate credentials without writing. The scheduled GitHub Actions workflow described below now runs this utility regularly; fall back to the CLI when you need manual overrides or local debugging.
 
 ## Automated price refresh workflow
 
-The repository ships `.github/workflows/price-refresh.yml`, which installs dependencies, restores the cached `data/ebay-price-cache.json`, and runs `npm run prices:update -- --limit 25` twice per day. Configure the `EBAY_APP_ID`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` secrets (plus optional `EBAY_REFRESH_HOURS`) in GitHub to enable the job. Trigger it manually when you need an ad-hoc update, override the default limit/filter via `workflow_dispatch` inputs, or pass `dry_run=true` to verify credentials without writing snapshots.
+The repository ships `.github/workflows/price-refresh.yml`, which installs dependencies, restores the cached `data/ebay-price-cache.json`, and runs `npm run prices:update -- --limit 25` twice per day. Configure the `EBAY_APP_ID`, `EBAY_CERT_ID`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` secrets (plus optional `EBAY_REFRESH_HOURS`) in GitHub to enable the job. Trigger it manually when you need an ad-hoc update, override the default limit/filter via `workflow_dispatch` inputs, or pass `dry_run=true` to verify credentials without writing snapshots.
 
 ## Catalog ingest worker
 

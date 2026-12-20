@@ -163,7 +163,8 @@ async function handleAccountDeletion(
 ): Promise<{ success: boolean; message: string }> {
   // Get Supabase client for database operations
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
-  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  const serviceKey =
+    Deno.env.get("RG_SECRET_KEY") ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const stubMode = Deno.env.get("EBAY_DELETION_STUB_MODE") === "true";
 
   if (!supabaseUrl || !serviceKey) {

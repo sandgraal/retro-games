@@ -18,7 +18,8 @@ Deno.serve(async (req: Request) => {
   const pathParts = path.split("/").filter(Boolean);
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-  const supabaseKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+  const supabaseKey =
+    Deno.env.get("RG_PUBLISHABLE_KEY") ?? Deno.env.get("SUPABASE_ANON_KEY") ?? "";
 
   // Get auth header for user operations
   const authHeader = req.headers.get("Authorization");
